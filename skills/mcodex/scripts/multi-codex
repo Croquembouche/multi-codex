@@ -1,0 +1,979 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+PROGRAM="multi-codex"
+VERSION="0.4.0"
+SKILL_NAME="mcodex"
+SELF="${BASH_SOURCE[0]}"
+
+die() {
+  printf '%s: %s\n' "$PROGRAM" "$*" >&2
+  exit 1
+}
+
+usage() {
+  cat <<'EOF'
+Keep multiple Codex CLI accounts signed in and select one without logging out.
+
+Usage:
+  multi-codex                         Launch Codex with the selected account
+  multi-codex add NAME [LOGIN_ARGS]  Create, log in, and select an account
+  multi-codex add NAME --no-login    Create and select without logging in
+  multi-codex login NAME [ARGS]      Log in once, then select the account
+  multi-codex logout NAME            Clear credentials but keep account data
+  multi-codex remove NAME [--yes]    Log out and permanently delete an account
+  multi-codex use NAME               Select an existing account
+  multi-codex current                Print the selected account
+  multi-codex list                   List configured accounts
+  multi-codex status [NAME|--all]    Show cached Codex login status
+  multi-codex run [--] [ARGS]        Run Codex with the selected account
+  multi-codex with NAME [--] [ARGS] Run Codex once with another account
+  multi-codex home NAME              Print an account's CODEX_HOME
+  multi-codex shell-init [bash|zsh]  Emit opt-in shell wrapper functions
+  multi-codex install [OPTIONS]      Install the launcher and $mcodex skill
+  multi-codex install-skill [OPTS]  Install only the $mcodex user skill
+  multi-codex help                   Show this help
+
+Login examples:
+  multi-codex add personal
+  multi-codex add work --device-auth
+  printenv OPENAI_API_KEY | multi-codex add api --with-api-key
+
+Account lifecycle:
+  multi-codex logout personal        Keep the account home, but clear its login
+  multi-codex login personal         Sign that label in to an account again
+  multi-codex remove personal        Delete credentials; keep shared sessions
+
+Switching examples:
+  multi-codex use work
+  multi-codex run -- -C /path/to/repo
+  multi-codex with personal -- exec "review this branch"
+
+Inside Codex CLI:
+  $mcodex                    List accounts and choose one
+  $mcodex work               Switch accounts and resume this conversation
+  /skills                    Open the skill picker, then select mcodex
+
+Codex does not support plugin-defined top-level slash commands, so /mcodex is
+not available. Sessions launched through multi-codex are supervised: selecting
+another account at the end of a turn restarts Codex and resumes the same local
+conversation automatically. A session launched directly with command codex
+must be restarted through multi-codex once before automatic handoff is active.
+
+Shell integration (current shell):
+  eval "$(multi-codex shell-init bash)"
+  multi-codex use work
+  codex -C /path/to/repo
+
+Add the eval line to your Bash or Zsh startup file only if you want the wrapper
+in every new shell.
+
+Environment:
+  MULTICODEX_HOME       Manager state directory
+                       Default: ${XDG_DATA_HOME:-$HOME/.local/share}/multi-codex
+  MULTICODEX_SHARED_HOME Shared conversation and SQLite state
+                       Default: $HOME/.codex
+  MULTICODEX_ACCOUNT    One-process account override for run
+  MULTICODEX_CODEX_BIN  Codex executable name or path
+  MULTICODEX_SKILLS_DIR User skill parent directory
+                       Default: $HOME/.agents/skills
+
+Each account receives an isolated credential home. Session transcripts,
+archives, shell snapshots, and SQLite thread metadata use the shared home so a
+conversation can resume under another account. The process is replaced at the
+turn boundary; authentication is not mutated inside a running Codex process.
+EOF
+}
+
+state_home() {
+  if [[ -n "${MULTICODEX_HOME:-}" ]]; then
+    printf '%s\n' "$MULTICODEX_HOME"
+  elif [[ -n "${XDG_DATA_HOME:-}" ]]; then
+    printf '%s/multi-codex\n' "$XDG_DATA_HOME"
+  elif [[ -n "${HOME:-}" ]]; then
+    printf '%s/.local/share/multi-codex\n' "$HOME"
+  else
+    die 'HOME is unset; set MULTICODEX_HOME to an absolute directory'
+  fi
+}
+
+shared_home() {
+  if [[ -n "${MULTICODEX_SHARED_HOME:-}" ]]; then
+    printf '%s\n' "$MULTICODEX_SHARED_HOME"
+  elif [[ -n "${HOME:-}" ]]; then
+    printf '%s/.codex\n' "$HOME"
+  else
+    die 'HOME is unset; set MULTICODEX_SHARED_HOME to an absolute directory'
+  fi
+}
+
+STATE_HOME="$(state_home)"
+[[ "$STATE_HOME" == /* ]] || die 'MULTICODEX_HOME must be an absolute path'
+ACCOUNTS_DIR="$STATE_HOME/accounts"
+CURRENT_FILE="$STATE_HOME/current"
+RUNTIME_DIR="$STATE_HOME/runtime"
+SHARED_HOME="$(shared_home)"
+[[ "$SHARED_HOME" == /* ]] || die 'MULTICODEX_SHARED_HOME must be an absolute path'
+
+file_mode() {
+  local path="$1"
+  if stat -c '%a' -- "$path" >/dev/null 2>&1; then
+    stat -c '%a' -- "$path"
+  else
+    stat -f '%Lp' -- "$path"
+  fi
+}
+
+ensure_mode() {
+  local path="$1"
+  local expected="$2"
+  local actual
+  actual="$(file_mode "$path")" || die "cannot inspect permissions for $path"
+  [[ "$actual" == "$expected" ]] || chmod "$expected" -- "$path"
+}
+
+ensure_state() {
+  local ignore_file
+  umask 077
+  mkdir -p -- "$ACCOUNTS_DIR" "$RUNTIME_DIR"
+  ensure_mode "$STATE_HOME" 700
+  ensure_mode "$ACCOUNTS_DIR" 700
+  ensure_mode "$RUNTIME_DIR" 700
+  ignore_file="$STATE_HOME/.gitignore"
+  if [[ ! -e "$ignore_file" && ! -L "$ignore_file" ]]; then
+    printf '*\n!.gitignore\n' >"$ignore_file"
+    chmod 600 -- "$ignore_file"
+  fi
+}
+
+ensure_shared_state() {
+  local path
+  umask 077
+  mkdir -p -- "$SHARED_HOME"
+  [[ -d "$SHARED_HOME" ]] || die "shared Codex home is not a directory: $SHARED_HOME"
+  for path in sessions archived_sessions shell_snapshots; do
+    if [[ ! -e "$SHARED_HOME/$path" && ! -L "$SHARED_HOME/$path" ]]; then
+      mkdir -- "$SHARED_HOME/$path"
+      chmod 700 -- "$SHARED_HOME/$path"
+    fi
+    [[ -d "$SHARED_HOME/$path" ]] ||
+      die "shared Codex state path is not a directory: $SHARED_HOME/$path"
+  done
+}
+
+validate_name() {
+  local name="${1:-}"
+  [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] ||
+    die 'account names must start with a letter or digit and contain only letters, digits, dot, underscore, or hyphen'
+}
+
+account_home() {
+  local name="$1"
+  validate_name "$name"
+  printf '%s/%s\n' "$ACCOUNTS_DIR" "$name"
+}
+
+migrate_directory_contents() {
+  local source="$1"
+  local target="$2"
+  local label="$3"
+  local path relative destination
+
+  while IFS= read -r -d '' path; do
+    relative="${path#"$source"/}"
+    destination="$target/$relative"
+    if [[ -L "$path" ]]; then
+      die "cannot migrate symbolic link in $label: $relative"
+    elif [[ -f "$path" && -e "$destination" ]] && ! cmp -s -- "$path" "$destination"; then
+      die "cannot merge conflicting shared session file for $label: $relative"
+    elif [[ ! -d "$path" && ! -f "$path" ]]; then
+      die "cannot migrate unsupported file in $label: $relative"
+    fi
+  done < <(find "$source" -mindepth 1 -print0)
+
+  while IFS= read -r -d '' path; do
+    relative="${path#"$source"/}"
+    destination="$target/$relative"
+    if [[ -d "$path" ]]; then
+      mkdir -p -- "$destination"
+    elif [[ ! -e "$destination" ]]; then
+      mkdir -p -- "$(dirname -- "$destination")"
+      mv -- "$path" "$destination"
+    else
+      rm -- "$path"
+    fi
+  done < <(find "$source" -mindepth 1 -print0)
+
+  while IFS= read -r -d '' path; do
+    [[ -d "$path" ]] && rmdir -- "$path"
+  done < <(find "$source" -mindepth 1 -depth -type d -print0)
+}
+
+ensure_shared_directory_link() {
+  local home="$1"
+  local entry="$2"
+  local label="$3"
+  local path="$home/$entry"
+  local target="$SHARED_HOME/$entry"
+  local actual expected
+
+  if [[ -L "$path" ]]; then
+    [[ -d "$path" ]] || die "broken shared state link for $label: $path"
+    actual="$(cd -P -- "$path" && pwd)"
+    expected="$(cd -P -- "$target" && pwd)"
+    [[ "$actual" == "$expected" ]] ||
+      die "account $label links $entry to a different shared home"
+    return
+  fi
+  if [[ -e "$path" ]]; then
+    [[ -d "$path" ]] || die "account state path is not a directory: $path"
+    migrate_directory_contents "$path" "$target" "$label/$entry"
+    rmdir -- "$path"
+  fi
+  ln -s -- "$target" "$path"
+}
+
+ensure_account_layout() {
+  local name="$1"
+  local home
+  home="$(account_home "$name")"
+  ensure_state
+  ensure_shared_state
+  ensure_shared_directory_link "$home" sessions "$name"
+  ensure_shared_directory_link "$home" archived_sessions "$name"
+  ensure_shared_directory_link "$home" shell_snapshots "$name"
+}
+
+require_account() {
+  local name="$1"
+  local home
+  home="$(account_home "$name")"
+  [[ ! -L "$home" ]] || die "account home is a symbolic link: $home"
+  [[ -d "$home" ]] || die "unknown account '$name'; add it first"
+  ensure_account_layout "$name"
+}
+
+create_account() {
+  local name="$1"
+  local home
+  validate_name "$name"
+  ensure_state
+  home="$(account_home "$name")"
+  [[ ! -e "$home" && ! -L "$home" ]] || die "account '$name' already exists"
+  mkdir -- "$home"
+  chmod 700 -- "$home"
+  ensure_account_layout "$name"
+}
+
+create_account_if_missing() {
+  local name="$1"
+  local home
+  validate_name "$name"
+  ensure_state
+  home="$(account_home "$name")"
+  [[ ! -L "$home" ]] || die "account home is a symbolic link: $home"
+  if [[ ! -e "$home" ]]; then
+    mkdir -- "$home"
+    chmod 700 -- "$home"
+    printf 'Created account %s.\n' "$name"
+  elif [[ ! -d "$home" ]]; then
+    die "account path is not a directory: $home"
+  fi
+  ensure_account_layout "$name"
+}
+
+set_current() {
+  local name="$1"
+  local tmp
+  require_account "$name"
+  ensure_state
+  tmp="$(mktemp "$STATE_HOME/.current.XXXXXX")"
+  chmod 600 -- "$tmp"
+  printf '%s\n' "$name" >"$tmp"
+  mv -f -- "$tmp" "$CURRENT_FILE"
+}
+
+read_current() {
+  local name
+  [[ -f "$CURRENT_FILE" && ! -L "$CURRENT_FILE" ]] ||
+    die 'no account is selected; run multi-codex add NAME or multi-codex use NAME'
+  IFS= read -r name <"$CURRENT_FILE" || true
+  validate_name "$name"
+  require_account "$name"
+  printf '%s\n' "$name"
+}
+
+selected_account() {
+  if [[ -n "${MULTICODEX_ACCOUNT:-}" ]]; then
+    validate_name "$MULTICODEX_ACCOUNT"
+    require_account "$MULTICODEX_ACCOUNT"
+    printf '%s\n' "$MULTICODEX_ACCOUNT"
+  else
+    read_current
+  fi
+}
+
+resolve_codex_bin() {
+  local candidate="${MULTICODEX_CODEX_BIN:-codex}"
+  local resolved
+  if [[ "$candidate" == */* ]]; then
+    [[ -x "$candidate" ]] || die "Codex executable is not runnable: $candidate"
+    printf '%s\n' "$candidate"
+    return
+  fi
+  resolved="$(command -v -- "$candidate" 2>/dev/null || true)"
+  [[ -n "$resolved" && -x "$resolved" ]] ||
+    die "cannot find Codex executable '$candidate'; set MULTICODEX_CODEX_BIN"
+  printf '%s\n' "$resolved"
+}
+
+run_codex_for() {
+  local name="$1"
+  shift
+  local home codex_bin sqlite_config
+  require_account "$name"
+  home="$(account_home "$name")"
+  codex_bin="$(resolve_codex_bin)"
+  sqlite_config="sqlite_home=$(toml_basic_string "$SHARED_HOME")"
+  MULTICODEX_HOME="$STATE_HOME" MULTICODEX_SHARED_HOME="$SHARED_HOME" \
+    CODEX_HOME="$home" CODEX_SQLITE_HOME="$SHARED_HOME" \
+    "$codex_bin" \
+      -c 'cli_auth_credentials_store="file"' \
+      -c "$sqlite_config" \
+      "$@"
+}
+
+toml_basic_string() {
+  local value="$1"
+  value="${value//\\/\\\\}"
+  value="${value//\"/\\\"}"
+  value="${value//$'\n'/\\n}"
+  value="${value//$'\r'/\\r}"
+  value="${value//$'\t'/\\t}"
+  printf '"%s"' "$value"
+}
+
+control_supervisor_pid() {
+  local control_dir="${MULTICODEX_CONTROL_DIR:-}"
+  local expected_parent actual_parent supervisor_file pid
+  [[ -n "$control_dir" && "$control_dir" == /* ]] || return 1
+  [[ -d "$control_dir" && ! -L "$control_dir" ]] || return 1
+  [[ -d "$RUNTIME_DIR" && ! -L "$RUNTIME_DIR" ]] || return 1
+  expected_parent="$(cd -P -- "$RUNTIME_DIR" && pwd)"
+  actual_parent="$(cd -P -- "$(dirname -- "$control_dir")" && pwd)"
+  [[ "$actual_parent" == "$expected_parent" ]] || return 1
+  supervisor_file="$control_dir/supervisor"
+  [[ -f "$supervisor_file" && ! -L "$supervisor_file" ]] || return 1
+  IFS= read -r pid <"$supervisor_file" || true
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+  [[ -z "${MULTICODEX_SUPERVISOR_PID:-}" ||
+    "$pid" == "$MULTICODEX_SUPERVISOR_PID" ]] || return 1
+  printf '%s\n' "$pid"
+}
+
+handoff_context_active() {
+  local thread_id="${CODEX_THREAD_ID:-}"
+  local supervisor_pid
+  [[ "$thread_id" =~ ^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$ ]] ||
+    return 1
+  supervisor_pid="$(control_supervisor_pid)" || return 1
+  kill -0 "$supervisor_pid" 2>/dev/null || return 1
+}
+
+queue_handoff() {
+  local name="$1"
+  local control_dir="${MULTICODEX_CONTROL_DIR:-}"
+  local thread_id="${CODEX_THREAD_ID:-}"
+  local tmp
+  handoff_context_active || return 1
+  tmp="$(mktemp "$control_dir/.request.XXXXXX")"
+  chmod 600 -- "$tmp"
+  printf '%s\n%s\n' "$name" "$thread_id" >"$tmp"
+  mv -f -- "$tmp" "$control_dir/request"
+}
+
+restore_terminal_after_handoff() {
+  local tty_fd
+  if [[ -t 0 ]] && { exec {tty_fd}<>/dev/tty; } 2>/dev/null; then
+    stty sane <&"$tty_fd" >&"$tty_fd" 2>/dev/null || true
+    printf '\033[?1049l\033[0m\033[?25h' >&"$tty_fd" 2>/dev/null || true
+    exec {tty_fd}>&-
+  fi
+}
+
+immediate_child_pids() {
+  local parent="$1"
+  if command -v pgrep >/dev/null 2>&1; then
+    pgrep -P "$parent" 2>/dev/null || true
+  else
+    ps -eo pid=,ppid= 2>/dev/null |
+      awk -v parent="$parent" '$2 == parent { print $1 }'
+  fi
+}
+
+terminate_codex_child() {
+  local child="$1"
+  local attempt pid
+  local -a process_ids=("$child")
+  kill -0 "$child" 2>/dev/null || return 0
+  while IFS= read -r pid; do
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]] && process_ids+=("$pid")
+  done < <(immediate_child_pids "$child")
+
+  # The npm launcher has a native Codex child. Signal both so a native TUI can
+  # restore terminal state before the wrapper is terminated.
+  for pid in "${process_ids[@]}"; do
+    kill -TSTP "$pid" 2>/dev/null || true
+  done
+  sleep 0.05
+  for pid in "${process_ids[@]}"; do
+    kill -TERM "$pid" 2>/dev/null || true
+    kill -CONT "$pid" 2>/dev/null || true
+  done
+  for ((attempt = 0; attempt < 40; attempt++)); do
+    kill -0 "$child" 2>/dev/null || break
+    sleep 0.05
+  done
+  if kill -0 "$child" 2>/dev/null; then
+    while IFS= read -r pid; do
+      [[ "$pid" =~ ^[1-9][0-9]*$ ]] && kill -KILL "$pid" 2>/dev/null || true
+    done < <(immediate_child_pids "$child")
+    kill -KILL "$child" 2>/dev/null || true
+  fi
+  wait "$child" 2>/dev/null || true
+}
+
+is_noninteractive_invocation() {
+  case "${1:-}" in
+    exec|e|review|login|logout|mcp|plugin|mcp-server|app-server|remote-control|completion|update|doctor|sandbox|debug|apply|delete|archive|unarchive|exec-server|features)
+      return 0
+      ;;
+    *) return 1 ;;
+  esac
+}
+
+run_supervised_for() {
+  local name="$1"
+  shift
+  local control_dir supervisor_file request_file codex_bin home notify_config sqlite_config
+  local child='' status=0 handoff_signal=0 target thread_id
+  local -a next_args=("$@")
+  local -a shell_env_overrides=()
+
+  require_account "$name"
+  ensure_state
+  control_dir="$(mktemp -d "$RUNTIME_DIR/session.XXXXXX")"
+  chmod 700 -- "$control_dir"
+  supervisor_file="$control_dir/supervisor"
+  request_file="$control_dir/request"
+  printf '%s\n' "$$" >"$supervisor_file"
+  chmod 600 -- "$supervisor_file"
+
+  trap 'handoff_signal=1' USR1
+  trap '[[ -z "$child" ]] || terminate_codex_child "$child"; restore_terminal_after_handoff; rm -rf -- "$control_dir"; exit 130' INT TERM HUP
+
+  while :; do
+    require_account "$name"
+    home="$(account_home "$name")"
+    codex_bin="$(resolve_codex_bin)"
+    notify_config="notify=[$(toml_basic_string "$(absolute_self)"),\"_notify\"]"
+    sqlite_config="sqlite_home=$(toml_basic_string "$SHARED_HOME")"
+    shell_env_overrides=(
+      -c "shell_environment_policy.set.MULTICODEX_HOME=$(toml_basic_string "$STATE_HOME")"
+      -c "shell_environment_policy.set.MULTICODEX_SHARED_HOME=$(toml_basic_string "$SHARED_HOME")"
+      -c "shell_environment_policy.set.MULTICODEX_ACTIVE_ACCOUNT=$(toml_basic_string "$name")"
+      -c "shell_environment_policy.set.MULTICODEX_CONTROL_DIR=$(toml_basic_string "$control_dir")"
+      -c "shell_environment_policy.set.MULTICODEX_SUPERVISOR_PID=$(toml_basic_string "$$")"
+      -c "shell_environment_policy.set.CODEX_HOME=$(toml_basic_string "$home")"
+      -c "shell_environment_policy.set.CODEX_SQLITE_HOME=$(toml_basic_string "$SHARED_HOME")"
+    )
+    rm -f -- "$request_file"
+    MULTICODEX_HOME="$STATE_HOME" \
+      MULTICODEX_SHARED_HOME="$SHARED_HOME" \
+      MULTICODEX_ACTIVE_ACCOUNT="$name" \
+      MULTICODEX_CONTROL_DIR="$control_dir" \
+      MULTICODEX_SUPERVISOR_PID="$$" \
+      CODEX_HOME="$home" \
+      CODEX_SQLITE_HOME="$SHARED_HOME" \
+      "$codex_bin" \
+        -c 'cli_auth_credentials_store="file"' \
+        -c "$sqlite_config" \
+        -c "$notify_config" \
+        "${shell_env_overrides[@]}" \
+        "${next_args[@]}" <&0 &
+    child=$!
+
+    if wait "$child"; then
+      status=0
+    else
+      status=$?
+    fi
+
+    if [[ "$handoff_signal" -ne 1 ]]; then
+      trap - USR1 INT TERM HUP
+      rm -rf -- "$control_dir"
+      return "$status"
+    fi
+
+    terminate_codex_child "$child"
+    child=''
+    restore_terminal_after_handoff
+    [[ -f "$request_file" && ! -L "$request_file" ]] ||
+      die 'account handoff was requested without a valid request file'
+    IFS= read -r target <"$request_file" || true
+    IFS= read -r thread_id < <(sed -n '2p' "$request_file") || true
+    validate_name "$target"
+    [[ "$thread_id" =~ ^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$ ]] ||
+      die 'account handoff request contains an invalid Codex thread id'
+    require_account "$target"
+    rm -f -- "$request_file"
+    name="$target"
+    next_args=(resume "$thread_id")
+    handoff_signal=0
+    printf 'Switching to account %s and resuming conversation %s.\n' "$name" "$thread_id"
+  done
+}
+
+cmd_internal_notify() {
+  local control_dir="${MULTICODEX_CONTROL_DIR:-}"
+  local supervisor_pid delay="${MULTICODEX_NOTIFY_DELAY:-0.15}"
+  [[ -n "$control_dir" && -f "$control_dir/request" &&
+    ! -L "$control_dir/request" ]] || return 0
+  supervisor_pid="$(control_supervisor_pid)" || return 0
+  [[ "$delay" =~ ^[0-9]+([.][0-9]+)?$ ]] || delay=0.15
+  if [[ "$delay" != 0 && "$delay" != 0.0 ]]; then
+    sleep "$delay"
+  fi
+  kill -USR1 "$supervisor_pid" 2>/dev/null || true
+}
+
+cmd_add() {
+  [[ $# -ge 1 ]] || die 'usage: multi-codex add NAME [LOGIN_ARGS]'
+  local name="$1"
+  shift
+  local do_login=1
+  local -a login_args=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --no-login) do_login=0 ;;
+      --) shift; login_args+=("$@"); break ;;
+      *) login_args+=("$1") ;;
+    esac
+    shift
+  done
+  create_account "$name"
+  if [[ "$do_login" -eq 1 ]]; then
+    printf 'Logging in account %s. Complete this one-time Codex login.\n' "$name"
+    if ! run_codex_for "$name" login "${login_args[@]}"; then
+      printf '%s: login failed; account home was kept at %s\n' \
+        "$PROGRAM" "$(account_home "$name")" >&2
+      return 1
+    fi
+  fi
+  set_current "$name"
+  printf 'Selected account %s.\n' "$name"
+}
+
+cmd_login() {
+  [[ $# -ge 1 ]] || die 'usage: multi-codex login NAME [LOGIN_ARGS]'
+  local name="$1"
+  shift
+  create_account_if_missing "$name"
+  local status
+  if run_codex_for "$name" login "$@"; then
+    set_current "$name"
+    printf 'Selected account %s.\n' "$name"
+  else
+    status=$?
+    printf '%s: login failed; account home was kept at %s\n' \
+      "$PROGRAM" "$(account_home "$name")" >&2
+    return "$status"
+  fi
+}
+
+cmd_logout() {
+  [[ $# -eq 1 ]] || die 'usage: multi-codex logout NAME'
+  local name="$1"
+  run_codex_for "$name" logout
+  printf 'Logged out account %s. Its account home and shared conversations were kept.\n' \
+    "$name"
+}
+
+cmd_remove() {
+  [[ $# -ge 1 ]] || die 'usage: multi-codex remove NAME [--yes]'
+  local name="$1"
+  shift
+  local assume_yes=0
+  local answer=''
+  local home active_home='' current=''
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --yes|-y) assume_yes=1 ;;
+      *) die 'usage: multi-codex remove NAME [--yes]' ;;
+    esac
+    shift
+  done
+
+  require_account "$name"
+  home="$(account_home "$name")"
+  [[ ! -L "$STATE_HOME" && -d "$STATE_HOME" ]] ||
+    die "manager state is not a private directory: $STATE_HOME"
+  [[ ! -L "$ACCOUNTS_DIR" && -d "$ACCOUNTS_DIR" ]] ||
+    die "accounts path is not a private directory: $ACCOUNTS_DIR"
+  [[ ! -L "$home/auth.json" ]] ||
+    die "refusing to remove account with a symbolic-link auth file: $name"
+
+  if [[ -n "${CODEX_HOME:-}" && -d "$CODEX_HOME" ]]; then
+    active_home="$(cd -P -- "$CODEX_HOME" 2>/dev/null && pwd || true)"
+  fi
+  if [[ -n "$active_home" && "$active_home" == "$(cd -P -- "$home" && pwd)" ]]; then
+    die "account '$name' is used by this Codex process; exit it and remove the account from another shell"
+  fi
+
+  if [[ "$assume_yes" -ne 1 ]]; then
+    if [[ ! -t 0 ]]; then
+      die "removal requires confirmation; rerun with --yes only after confirming permanent deletion of '$name'"
+    fi
+    printf "Permanently remove account '%s'? This deletes its credentials and account-local config/logs; shared conversations are kept. [y/N] " \
+      "$name" >&2
+    IFS= read -r answer || true
+    case "$answer" in
+      y|Y|yes|Yes|YES) ;;
+      *) printf 'Removal cancelled.\n'; return 0 ;;
+    esac
+  fi
+
+  if [[ -f "$CURRENT_FILE" && ! -L "$CURRENT_FILE" ]]; then
+    IFS= read -r current <"$CURRENT_FILE" || true
+  fi
+
+  if ! run_codex_for "$name" logout; then
+    die "Codex logout failed; account '$name' was not removed"
+  fi
+  rm -rf -- "$home"
+  if [[ "$current" == "$name" ]]; then
+    rm -f -- "$CURRENT_FILE"
+  fi
+  printf 'Removed account %s. Shared conversations were kept in %s.\n' \
+    "$name" "$SHARED_HOME"
+  if [[ "$current" == "$name" ]]; then
+    printf 'No account is selected. Run multi-codex use NAME before launching again.\n'
+  fi
+}
+
+cmd_use() {
+  [[ $# -eq 1 ]] || die 'usage: multi-codex use NAME'
+  local name="$1"
+  if [[ "${MULTICODEX_ACTIVE_ACCOUNT:-}" == "$name" &&
+    -n "${MULTICODEX_CONTROL_DIR:-}" ]]; then
+    set_current "$name"
+    printf 'Account %s is already active for this conversation.\n' "$name"
+  elif handoff_context_active; then
+    if ! run_codex_for "$name" login status >/dev/null; then
+      die "account '$name' is not logged in; run multi-codex login $name before switching"
+    fi
+    set_current "$name"
+    queue_handoff "$name" || die 'the supervised account handoff could not be queued'
+    printf 'Queued account switch to %s. This conversation will resume automatically after the current turn.\n' \
+      "$name"
+  else
+    set_current "$name"
+    printf 'Selected account %s. Launch or resume through multi-codex once to enable automatic in-session handoff.\n' \
+      "$name"
+  fi
+}
+
+cmd_current() {
+  [[ $# -eq 0 ]] || die 'usage: multi-codex current'
+  read_current
+}
+
+account_names() {
+  local path
+  [[ -e "$ACCOUNTS_DIR" || -L "$ACCOUNTS_DIR" ]] || return 0
+  [[ -d "$ACCOUNTS_DIR" && ! -L "$ACCOUNTS_DIR" ]] ||
+    die "accounts path is not a private directory: $ACCOUNTS_DIR"
+  shopt -s nullglob
+  for path in "$ACCOUNTS_DIR"/*; do
+    if [[ -d "$path" && ! -L "$path" ]]; then
+      basename -- "$path"
+    fi
+  done
+  shopt -u nullglob
+}
+
+cmd_list() {
+  [[ $# -eq 0 ]] || die 'usage: multi-codex list'
+  local current='' name found=0
+  if [[ -f "$CURRENT_FILE" && ! -L "$CURRENT_FILE" ]]; then
+    IFS= read -r current <"$CURRENT_FILE" || true
+  fi
+  while IFS= read -r name; do
+    [[ -n "$name" ]] || continue
+    found=1
+    if [[ "$name" == "$current" ]]; then
+      printf '* %s\n' "$name"
+    else
+      printf '  %s\n' "$name"
+    fi
+  done < <(account_names)
+  [[ "$found" -eq 1 ]] || printf 'No accounts configured.\n'
+}
+
+status_one() {
+  local name="$1"
+  printf '[%s]\n' "$name"
+  run_codex_for "$name" login status
+}
+
+cmd_status() {
+  [[ $# -le 1 ]] || die 'usage: multi-codex status [NAME|--all]'
+  local name found=0 failed=0
+  if [[ "${1:-}" == '--all' ]]; then
+    while IFS= read -r name; do
+      [[ -n "$name" ]] || continue
+      found=1
+      if ! status_one "$name"; then
+        failed=1
+      fi
+    done < <(account_names)
+    [[ "$found" -eq 1 ]] || printf 'No accounts configured.\n'
+    return "$failed"
+  fi
+  name="${1:-$(selected_account)}"
+  validate_name "$name"
+  status_one "$name"
+}
+
+cmd_run() {
+  if [[ "${1:-}" == '--' ]]; then shift; fi
+  local name
+  name="$(selected_account)"
+  if is_noninteractive_invocation "$@"; then
+    run_codex_for "$name" "$@"
+  else
+    run_supervised_for "$name" "$@"
+  fi
+}
+
+cmd_with() {
+  [[ $# -ge 1 ]] || die 'usage: multi-codex with NAME [--] [CODEX_ARGS]'
+  local name="$1"
+  shift
+  if [[ "${1:-}" == '--' ]]; then shift; fi
+  if is_noninteractive_invocation "$@"; then
+    run_codex_for "$name" "$@"
+  else
+    run_supervised_for "$name" "$@"
+  fi
+}
+
+cmd_home() {
+  [[ $# -eq 1 ]] || die 'usage: multi-codex home NAME'
+  require_account "$1"
+  account_home "$1"
+}
+
+absolute_self() {
+  local dir base
+  dir="$(cd -P -- "$(dirname -- "$SELF")" && pwd)"
+  base="$(basename -- "$SELF")"
+  printf '%s/%s\n' "$dir" "$base"
+}
+
+cmd_shell_init() {
+  [[ $# -le 1 ]] || die 'usage: multi-codex shell-init [bash|zsh]'
+  local shell_name="${1:-bash}"
+  local launcher quoted
+  case "$shell_name" in
+    bash|zsh) ;;
+    *) die "unsupported shell '$shell_name'; use bash or zsh" ;;
+  esac
+  launcher="$(absolute_self)"
+  printf -v quoted '%q' "$launcher"
+  printf '# Generated by multi-codex for %s.\n' "$shell_name"
+  printf 'mcx() { %s "$@"; }\n' "$quoted"
+  printf 'codex() { %s run -- "$@"; }\n' "$quoted"
+  printf '# Run `command codex` to bypass the wrapper.\n'
+}
+
+skill_source_root() {
+  local script_path script_dir skill_root
+  script_path="$(absolute_self)"
+  script_dir="$(dirname -- "$script_path")"
+  skill_root="$(cd -P -- "$script_dir/.." && pwd)"
+  [[ -f "$skill_root/SKILL.md" && -f "$skill_root/agents/openai.yaml" ]] ||
+    return 1
+  printf '%s\n' "$skill_root"
+}
+
+install_skill_into() {
+  local skills_dir="$1"
+  local force="$2"
+  local source target tmp backup=''
+  [[ "$skills_dir" == /* ]] || die 'skills directory must be absolute'
+  source="$(skill_source_root)" ||
+    die 'skill files are unavailable; run install from the plugin source launcher'
+  mkdir -p -- "$skills_dir"
+  target="$skills_dir/$SKILL_NAME"
+
+  if [[ -e "$target" || -L "$target" ]]; then
+    if [[ -d "$target" && ! -L "$target" ]] &&
+      diff -qr -- "$source" "$target" >/dev/null 2>&1; then
+      printf 'Skill already installed at %s.\n' "$target"
+      return
+    fi
+    [[ "$force" -eq 1 ]] ||
+      die "$target already exists; pass --force to replace it"
+  fi
+
+  tmp="$(mktemp -d "$skills_dir/.${SKILL_NAME}.XXXXXX")"
+  if ! cp -R -- "$source/." "$tmp/"; then
+    rm -rf -- "$tmp"
+    die 'failed to copy skill files'
+  fi
+  find "$tmp" -type d -exec chmod 755 -- {} +
+  find "$tmp" -type f -exec chmod 644 -- {} +
+  chmod 755 -- "$tmp/scripts/multi-codex"
+
+  if [[ -e "$target" || -L "$target" ]]; then
+    backup="$skills_dir/.${SKILL_NAME}.backup.$$"
+    mv -- "$target" "$backup"
+  fi
+  if ! mv -- "$tmp" "$target"; then
+    [[ -z "$backup" ]] || mv -- "$backup" "$target"
+    rm -rf -- "$tmp"
+    die 'failed to activate installed skill'
+  fi
+  [[ -z "$backup" ]] || rm -rf -- "$backup"
+  printf 'Installed $%s skill at %s.\n' "$SKILL_NAME" "$target"
+}
+
+default_skills_dir() {
+  if [[ -n "${MULTICODEX_SKILLS_DIR:-}" ]]; then
+    printf '%s\n' "$MULTICODEX_SKILLS_DIR"
+  elif [[ -n "${HOME:-}" ]]; then
+    printf '%s/.agents/skills\n' "$HOME"
+  else
+    die 'HOME is unset; pass --skills-dir DIR'
+  fi
+}
+
+cmd_install_skill() {
+  local skills_dir=''
+  local force=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --skills-dir)
+        [[ $# -ge 2 ]] || die '--skills-dir requires a directory'
+        skills_dir="$2"
+        shift
+        ;;
+      --force) force=1 ;;
+      *) die 'usage: multi-codex install-skill [--skills-dir DIR] [--force]' ;;
+    esac
+    shift
+  done
+  [[ -n "$skills_dir" ]] || skills_dir="$(default_skills_dir)"
+  install_skill_into "$skills_dir" "$force"
+  printf 'Start a new Codex session, then invoke $%s or select it through /skills.\n' "$SKILL_NAME"
+}
+
+cmd_install() {
+  local bin_dir=''
+  local skills_dir=''
+  local install_skill=1
+  local force=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --bin-dir)
+        [[ $# -ge 2 ]] || die '--bin-dir requires a directory'
+        bin_dir="$2"
+        shift
+        ;;
+      --skills-dir)
+        [[ $# -ge 2 ]] || die '--skills-dir requires a directory'
+        skills_dir="$2"
+        shift
+        ;;
+      --no-skill) install_skill=0 ;;
+      --force) force=1 ;;
+      *) die 'usage: multi-codex install [--bin-dir DIR] [--skills-dir DIR] [--no-skill] [--force]' ;;
+    esac
+    shift
+  done
+  if [[ -z "$bin_dir" ]]; then
+    [[ -n "${HOME:-}" ]] || die 'HOME is unset; pass --bin-dir DIR'
+    bin_dir="${XDG_BIN_HOME:-$HOME/.local/bin}"
+  fi
+  [[ "$bin_dir" == /* ]] || die 'install directory must be absolute'
+  mkdir -p -- "$bin_dir"
+  local target="$bin_dir/$PROGRAM"
+  local source tmp
+  source="$(absolute_self)"
+  if [[ -e "$target" || -L "$target" ]]; then
+    if cmp -s -- "$source" "$target"; then
+      printf 'Launcher already installed at %s.\n' "$target"
+    else
+      [[ "$force" -eq 1 ]] ||
+        die "$target already exists; pass --force to replace it"
+      tmp="$(mktemp "$bin_dir/.multi-codex.XXXXXX")"
+      cp -- "$source" "$tmp"
+      chmod 755 -- "$tmp"
+      mv -f -- "$tmp" "$target"
+      printf 'Installed %s.\n' "$target"
+    fi
+  else
+    tmp="$(mktemp "$bin_dir/.multi-codex.XXXXXX")"
+    cp -- "$source" "$tmp"
+    chmod 755 -- "$tmp"
+    mv -f -- "$tmp" "$target"
+    printf 'Installed %s.\n' "$target"
+  fi
+  if [[ "$install_skill" -eq 1 ]]; then
+    [[ -n "$skills_dir" ]] || skills_dir="$(default_skills_dir)"
+    install_skill_into "$skills_dir" "$force"
+    printf 'Start a new Codex session, then invoke $%s or select it through /skills.\n' "$SKILL_NAME"
+  fi
+  printf 'Enable supervised shell launches with: eval "$(multi-codex shell-init bash)"\n'
+  printf 'To resume the latest conversation under supervision: codex resume --last\n'
+}
+
+main() {
+  if [[ $# -eq 0 ]]; then
+    cmd_run
+    return
+  fi
+  local command="$1"
+  shift
+  case "$command" in
+    add) cmd_add "$@" ;;
+    login) cmd_login "$@" ;;
+    logout) cmd_logout "$@" ;;
+    remove|rm|delete) cmd_remove "$@" ;;
+    use|switch) cmd_use "$@" ;;
+    current) cmd_current "$@" ;;
+    list|ls) cmd_list "$@" ;;
+    status) cmd_status "$@" ;;
+    run) cmd_run "$@" ;;
+    with) cmd_with "$@" ;;
+    home) cmd_home "$@" ;;
+    shell-init) cmd_shell_init "$@" ;;
+    install) cmd_install "$@" ;;
+    install-skill) cmd_install_skill "$@" ;;
+    _notify) cmd_internal_notify "$@" ;;
+    help|-h|--help) usage ;;
+    version|-V|--version) printf '%s %s\n' "$PROGRAM" "$VERSION" ;;
+    *)
+      if [[ $# -eq 0 && "$command" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ &&
+        -d "$ACCOUNTS_DIR/$command" && ! -L "$ACCOUNTS_DIR/$command" ]]; then
+        cmd_use "$command"
+      else
+        die "unknown command '$command'; run multi-codex help"
+      fi
+      ;;
+  esac
+}
+
+main "$@"

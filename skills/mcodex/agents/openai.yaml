@@ -1,0 +1,6 @@
+interface:
+  display_name: "mcodex Account Switcher"
+  short_description: "Switch Codex accounts and resume conversations"
+  default_prompt: "Use $mcodex to switch Codex accounts while keeping this local conversation."
+policy:
+  allow_implicit_invocation: false

@@ -1,0 +1,24 @@
+{
+  "name": "multi-codex",
+  "version": "0.4.0",
+  "description": "Switch persistent Codex CLI accounts while resuming the same local conversation.",
+  "author": {
+    "name": "MultiCodex contributors"
+  },
+  "license": "MIT",
+  "keywords": ["codex", "accounts", "authentication", "cli"],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Multi-Codex Account Switcher",
+    "shortDescription": "Switch Codex accounts without losing the current thread.",
+    "longDescription": "Keeps credentials in an isolated CODEX_HOME for each named account while sharing local session and SQLite thread state. The mcodex skill can add, select, reauthenticate, and remove saved accounts, then automatically restart and resume the current conversation under a newly selected account.",
+    "developerName": "MultiCodex contributors",
+    "category": "Productivity",
+    "capabilities": ["Interactive", "Write"],
+    "defaultPrompt": [
+      "Set up two persistent Codex CLI accounts.",
+      "Switch my Codex account and resume this conversation.",
+      "Show my configured Codex accounts and login status."
+    ]
+  }
+}
